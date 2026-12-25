@@ -995,11 +995,7 @@ async function forwardTgDocument(env, msg, doc, active, chatId, user) {
   }
   await forwardTgFile(env, doc.file_id, doc.file_name || "file", msg.caption, active, chatId, user);
 }
-
 async function processTgMedia(env, msg, userId, chatId, username) {
-  const user = await ensureUser(env, "tg", userId, username);
-  if (!user.activeCode)
-    async function processTgMedia(env, msg, userId, chatId, username) {
   const user = await ensureUser(env, "tg", userId, username);
   if (!user.activeCode) { await sendMessage(env, "tg", chatId, ERR_NO_ACTIVE, TG_KEYBOARD); return; }
   const active = user.bridges.find((b) => b.code === user.activeCode);
