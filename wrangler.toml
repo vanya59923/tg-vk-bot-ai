@@ -4,7 +4,7 @@ compatibility_date = "2024-01-01"
 
 [vars]
 AI_BASE_URL = "https://api.aitunnel.ru/v1"
-AI_EXTRA_JSON = "{\"search\":true}"
+AI_EXTRA_JSON = "{\"reasoning\":{\"effort\":\"none\"},\"tools\":[{\"type\":\"aitunnel:web_search\",\"parameters\":{\"max_results\":5,\"max_total_results\":15,\"search_context_size\":\"medium\"}}]}"
 AI_MAX_TOKENS = "8000"
 AI_MODEL = "deepseek-v4.1-flash-1017"
 AI_RATE_LIMIT = "30"
