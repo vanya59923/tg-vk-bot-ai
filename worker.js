@@ -1,17 +1,21 @@
 // ============================================================
-//  Constants
+//  tg-vk-bot-ai — мосты TG<->VK + ИИ-мост (deepseek v4.1 1017)
+//  Один воркер, один файл.
 // ============================================================
+
+// ---------- Constants ----------
 
 const VK_API_VERSION = "5.199";
 const MAX_BRIDGES = 5;
 const DAILY_PHOTO_LIMIT = 50;
 const MAX_VOICE_DURATION = 20;
-const MAX_VOICE_BYTES = 2097152;       // 2 МБ
+const MAX_VOICE_BYTES = 2097152;        // 2 МБ
 const MAX_VIDEO_DURATION = 60;
-const MAX_VIDEO_BYTES = 15728640;      // 15 МБ
+const MAX_VIDEO_BYTES = 15728640;       // 15 МБ
 const VIDEO_MIN_BYTES = 2097152;
-const VIDEO_BYTES_PER_SEC = 262144;    // 256 КБ/с
-const MAX_DOC_BYTES = 10485760;        // 10 МБ
+const VIDEO_BYTES_PER_SEC = 262144;     // 256 КБ/с
+const MAX_DOC_BYTES = 10485760;         // 10 МБ
+const MAX_TG_UPLOAD_BYTES = 47185920;   // ~45 МБ — предел TG на загрузку файлом
 
 const TG_KEYBOARD = {
   keyboard: [
@@ -55,14 +59,35 @@ const ERR_VIDEO_LIMIT   = "видео/кружочек должно быть д�
 const ERR_DOC_TOO_BIG   = "Файл слишком тяжелый (максимум 10 МБ).";
 const ERR_VK_BLOCKED    = "этот тип файла заблокирован сервером ВК";
 const OK_DELIVERED      = "сообщение доставлено";
+const ERR_VK_VIDEO_NO_ACCESS = "ВК не отдаёт боту это видео (нет доступа). Открой напрямую: ";
+const ERR_AI_ONLY_TEXT  = "нейросеть понимает только текст";
+const ERR_AI_BUSY       = "слишком часто — подожди минуту";
+const ERR_AI_TIMEOUT    = "нейросеть не успела ответить, попробуй ещё раз";
+const ERR_AI_NET        = "не удалось связаться с нейросетью, попробуйте ещё раз";
+const ERR_AI_NOT_CONFIGURED = "ИИ-мост не настроен: нет секрета AITUNNEL_KEY";
+
+// ИИ-мост
+const AI_PLATFORM = "ai";
+const AI_CODE     = "aii-101-aii";
+const AI_NICK     = "deepseek v4.1 (1017)";
+const AI_OWNERS   = new Set(["tg:1453608959", "vk:555695106"]);
+const AI_DEFAULT_MODEL  = "deepseek-v4.1-flash-1017";
+const AI_DEFAULT_BASE   = "https://api.aitunnel.ru/v1";
+const AI_DEFAULT_SYSTEM = "Ты — универсальный ИИ-ассистент в переписке. Отвечай на языке пользователя, по делу и без лишних рассуждений.";
 
 // ============================================================
 //  Small helpers
 // ============================================================
 
 const todayStr = () => new Date().toISOString().slice(0, 10);
-const platformLabel = (p) => (p === "tg" ? "ТГ" : "ВК");
+const platformLabel = (p) =>
+  (p === "tg" ? "ТГ" : p === "vk" ? "ВК" : p === AI_PLATFORM ? "ИИ" : String(p).toUpperCase());
 const kbFor = (p) => (p === "tg" ? TG_KEYBOARD : VK_KEYBOARD);
+const escapeHtml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const vkHeaders = () => ({
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+  "Referer": "https://vk.com/",
+});
 
 function randId() {
   const arr = new Uint32Array(1);
@@ -92,6 +117,7 @@ function keyCandidate() {
 async function generateUniqueKey(env) {
   for (;;) {
     const code = keyCandidate();
+    if (code === AI_CODE) continue;
     if ((await env.BOT_KV.get(`bridgekey:${code}`)) === null) return code;
   }
 }
@@ -105,8 +131,15 @@ const saveOwnerByKey = (env, code, owner) => env.BOT_KV.put(`bridgekey:${code}`,
 const getUser  = (env, p, id)      => env.BOT_KV.get(`user:${p}:${id}`, "json");
 const saveUser = (env, p, id, u)   => env.BOT_KV.put(`user:${p}:${id}`, JSON.stringify(u));
 
+// число "настоящих" мостов (ИИ-мост слот не занимает)
+function realBridgeCount(user) {
+  return (user.bridges || []).filter((b) => b.platform !== AI_PLATFORM).length;
+}
+
 async function ensureUser(env, platform, userId, username) {
   let user = await getUser(env, platform, userId);
+  let changed = false;
+
   if (!user) {
     const code = await generateUniqueKey(env);
     user = {
@@ -117,13 +150,23 @@ async function ensureUser(env, platform, userId, username) {
       state: "idle",
     };
     await saveOwnerByKey(env, code, { platform, userId });
-    await saveUser(env, platform, userId, user);
-    return user;
+    changed = true;
   }
+
   if (username && user.myName !== username) {
     user.myName = username;
-    await saveUser(env, platform, userId, user);
+    changed = true;
   }
+
+  // ИИ-мост жёстко закреплён за владельцем — появляется сам
+  if (AI_OWNERS.has(`${platform}:${userId}`) && !(user.bridges || []).some((b) => b.platform === AI_PLATFORM)) {
+    user.bridges = user.bridges || [];
+    user.bridges.push({ code: AI_CODE, platform: AI_PLATFORM, chatId: "ai", nickname: AI_NICK });
+    if (!user.activeCode) user.activeCode = AI_CODE;
+    changed = true;
+  }
+
+  if (changed) await saveUser(env, platform, userId, user);
   return user;
 }
 
@@ -156,14 +199,24 @@ async function refundPhoto(env) {
 //  TG send helpers
 // ============================================================
 
-async function sendTg(env, chatId, text, replyMarkup) {
+async function sendTg(env, chatId, text, replyMarkup, opts) {
   const payload = { chat_id: chatId, text };
   if (replyMarkup) payload.reply_markup = replyMarkup;
+  if (opts && opts.parseMode) payload.parse_mode = opts.parseMode;
   const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   return r.ok;
+}
+
+async function tgTyping(env, chatId) {
+  try {
+    await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendChatAction`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, action: "typing" }),
+    });
+  } catch (e) { /* ignore */ }
 }
 
 async function tgCall(env, method, params) {
@@ -199,6 +252,11 @@ async function sendTgVideoFileId(env, chatId, fileId, caption) {
   if (caption) p.set("caption", caption.slice(0, 1024));
   return tgCall(env, "sendVideo", p);
 }
+async function sendTgVideoUrl(env, chatId, url, caption) {
+  const p = new URLSearchParams({ chat_id: String(chatId), video: url });
+  if (caption) p.set("caption", caption.slice(0, 1024));
+  return tgCall(env, "sendVideo", p);
+}
 async function sendTgVideoBlob(env, chatId, blob, caption) {
   const fd = new FormData();
   fd.append("chat_id", String(chatId));
@@ -211,6 +269,11 @@ async function sendTgVideoNoteBlob(env, chatId, blob) {
   fd.append("chat_id", String(chatId));
   fd.append("video_note", blob, "video_note.mp4");
   return tgCall(env, "sendVideoNote", fd);
+}
+async function sendTgAnimationFileId(env, chatId, fileId, caption) {
+  const p = new URLSearchParams({ chat_id: String(chatId), animation: fileId });
+  if (caption) p.set("caption", caption.slice(0, 1024));
+  return tgCall(env, "sendAnimation", p);
 }
 async function sendTgDocumentFileId(env, chatId, fileId, caption) {
   const p = new URLSearchParams({ chat_id: String(chatId), document: fileId });
@@ -241,13 +304,32 @@ async function sendVk(env, userId, text, keyboard, attachment) {
   if (attachment) p.set("attachment", attachment);
   const r = await fetch("https://api.vk.com/method/messages.send", { method: "POST", body: p });
   const d = await r.json();
-  if (d.error) console.error("VK send error:", d.error);
+  if (d.error) console.error("VK send error:", JSON.stringify(d.error));
   return !d.error;
 }
 
-async function sendMessage(env, platform, chatId, text, replyMarkup) {
-  if (platform === "tg") return sendTg(env, chatId, text, replyMarkup);
+async function sendMessage(env, platform, chatId, text, replyMarkup, opts) {
+  if (platform === "tg") return sendTg(env, chatId, text, replyMarkup, opts);
+  if (platform === AI_PLATFORM) return false;
   return sendVk(env, chatId, text, replyMarkup);
+}
+
+// длинные ответы (ИИ) режем на куски
+async function sendChunks(env, platform, chatId, text, kb) {
+  const limit = platform === "tg" ? 3900 : 1900;
+  const parts = [];
+  let rest = String(text || "").trim() || "(пустой ответ)";
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n", limit);
+    if (cut < Math.floor(limit * 0.5)) cut = rest.lastIndexOf(" ", limit);
+    if (cut < Math.floor(limit * 0.5)) cut = limit;
+    parts.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  parts.push(rest);
+  for (let i = 0; i < parts.length; i++) {
+    await sendMessage(env, platform, chatId, parts[i], i === parts.length - 1 ? kb : null);
+  }
 }
 
 // ============================================================
@@ -280,12 +362,15 @@ async function downloadTgFile(env, fileId) {
   if (!f.ok) return null;
   return f.blob();
 }
-async function downloadUrl(url) {
+async function downloadUrl(url, headers) {
   try {
-    const r = await fetch(url);
-    if (!r.ok) return null;
-    return r.blob();
-  } catch { return null; }
+    const r = await fetch(url, headers ? { headers } : undefined);
+    if (!r.ok) {
+      console.error("downloadUrl HTTP", r.status);
+      return null;
+    }
+    return await r.blob();
+  } catch (e) { console.error("downloadUrl:", e && e.message); return null; }
 }
 
 // ============================================================
@@ -295,17 +380,17 @@ async function downloadUrl(url) {
 async function uploadPhotoToVk(env, peerId, blob) {
   const s = await fetch(`https://api.vk.com/method/photos.getMessagesUploadServer?peer_id=${peerId}&access_token=${env.VK_TOKEN}&v=${VK_API_VERSION}`);
   const sd = await s.json();
-  if (!sd.response || !sd.response.upload_url) return null;
+  if (!sd.response || !sd.response.upload_url) { console.error("photos.getMessagesUploadServer:", JSON.stringify(sd.error || sd)); return null; }
   const fd = new FormData();
   fd.append("photo", blob, "photo.jpg");
   const u = await (await fetch(sd.response.upload_url, { method: "POST", body: fd })).json();
-  if (!u.photo || !u.hash || u.server === undefined) return null;
+  if (!u.photo || !u.hash || u.server === undefined) { console.error("upload photo:", JSON.stringify(u)); return null; }
   const p = new URLSearchParams({
     access_token: env.VK_TOKEN, v: VK_API_VERSION,
     server: String(u.server), photo: u.photo, hash: u.hash,
   });
   const sv = await (await fetch("https://api.vk.com/method/photos.saveMessagesPhoto", { method: "POST", body: p })).json();
-  if (!sv.response || !sv.response[0]) return null;
+  if (!sv.response || !sv.response[0]) { console.error("photos.saveMessagesPhoto:", JSON.stringify(sv.error || sv)); return null; }
   const ph = sv.response[0];
   return `photo${ph.owner_id}_${ph.id}`;
 }
@@ -314,34 +399,60 @@ async function uploadDocToVk(env, peerId, blob, filename, asVoice) {
   const type = asVoice ? "&type=audio_message" : "";
   const s = await fetch(`https://api.vk.com/method/docs.getMessagesUploadServer?peer_id=${peerId}${type}&access_token=${env.VK_TOKEN}&v=${VK_API_VERSION}`);
   const sd = await s.json();
-  if (!sd.response || !sd.response.upload_url) return null;
+  if (!sd.response || !sd.response.upload_url) { console.error("docs.getMessagesUploadServer:", JSON.stringify(sd.error || sd)); return null; }
   const fd = new FormData();
   fd.append("file", blob, filename || "file");
   const u = await (await fetch(sd.response.upload_url, { method: "POST", body: fd })).json();
-  if (!u.file) return null;
+  if (!u.file) { console.error("upload doc:", JSON.stringify(u)); return null; }
   const p = new URLSearchParams({ access_token: env.VK_TOKEN, v: VK_API_VERSION, file: u.file });
   const sv = await (await fetch("https://api.vk.com/method/docs.save", { method: "POST", body: p })).json();
   const item = sv.response && (sv.response.audio_message || sv.response.doc || sv.response[0]);
-  if (!item) return null;
+  if (!item) { console.error("docs.save:", JSON.stringify(sv.error || sv)); return null; }
   return `doc${item.owner_id}_${item.id}`;
 }
 
-async function getVkVideoMp4(env, video) {
-  if (video.files && (video.files.mp4_480 || video.files.mp4_360)) {
-    return video.files.mp4_480 || video.files.mp4_360;
+// ============================================================
+//  VK video: многопутевое получение mp4
+// ============================================================
+
+function pickVkMp4(files) {
+  if (!files) return null;
+  const order = ["mp4_1080", "mp4_720", "mp4_480", "mp4_360", "mp4_240", "mp4_144"];
+  for (const k of order) if (files[k]) return files[k];
+  return null;
+}
+
+async function getVkVideoMp4(env, v) {
+  // 1) прямо из вложения сообщения
+  const direct = pickVkMp4(v.files);
+  if (direct) return { url: direct, src: "attachments" };
+
+  // 2) video.get: сначала пользовательский токен (если заведён), потом обычный
+  const tokens = [];
+  if (env.VK_USER_TOKEN) tokens.push({ token: env.VK_USER_TOKEN, name: "VK_USER_TOKEN" });
+  if (env.VK_TOKEN) tokens.push({ token: env.VK_TOKEN, name: "VK_TOKEN" });
+
+  for (const t of tokens) {
+    try {
+      const p = new URLSearchParams({
+        access_token: t.token,
+        v: VK_API_VERSION,
+        videos: `${v.owner_id}_${v.id}`,
+      });
+      if (v.access_key) p.set("access_key", v.access_key);
+      const r = await fetch(`https://api.vk.com/method/video.get?${p}`);
+      const d = await r.json();
+      if (d.error) {
+        console.error(`video.get (${t.name}):`, d.error.error_code, d.error.error_msg);
+        continue;
+      }
+      const item = d.response && d.response.items && d.response.items[0];
+      const url = item && pickVkMp4(item.files);
+      if (url) return { url, src: "video.get/" + t.name };
+      console.error(`video.get (${t.name}): mp4-ссылок нет в ответе`);
+    } catch (e) { console.error(`video.get (${t.name}):`, e && e.message); }
   }
-  try {
-    const p = new URLSearchParams({
-      access_token: env.VK_TOKEN, v: VK_API_VERSION,
-      owner_id: String(video.owner_id),
-      videos: `${video.owner_id}_${video.id}`,
-    });
-    if (video.access_key) p.set("access_key", video.access_key);
-    const d = await (await fetch(`https://api.vk.com/method/video.get?${p}`)).json();
-    if (!d.response || !d.response.items || !d.response.items[0]) return null;
-    const files = d.response.items[0].files || {};
-    return files.mp4_480 || files.mp4_360 || files.mp4_240 || null;
-  } catch { return null; }
+  return null;
 }
 
 // ============================================================
@@ -366,8 +477,26 @@ function listForSelect(user) {
   return `Введите число 1-${user.bridges.length} для того чтобы выбрать нового получателя или 6 чтобы вернуться:\n${lines.join("\n")}`;
 }
 function listForRemove(user) {
-  const lines = user.bridges.map((b, i) => `${i + 1}. ${b.nickname} (${platformLabel(b.platform)})`);
+  const lines = user.bridges.map((b, i) =>
+    `${i + 1}. ${b.nickname} (${platformLabel(b.platform)})${b.platform === AI_PLATFORM ? " [закреплён]" : ""}`);
   return `Введите число 1-${user.bridges.length} для удаления моста или 6 чтобы вернуться назад:\n${lines.join("\n")}`;
+}
+
+// сообщение с кодом моста (в TG код кликабельный — тап копирует)
+async function sendMyCode(env, platform, chatId, user) {
+  const kb = kbFor(platform);
+  if (platform === "tg") {
+    const text =
+      `Ваш код моста: <code>${escapeHtml(user.myCode)}</code>\n` +
+      `(нажми на код — скопируется)\n` +
+      `Отправьте его собеседнику, чтобы он подключился.`;
+    await sendMessage(env, "tg", chatId, text, kb, { parseMode: "HTML" });
+  } else {
+    const text =
+      `Ваш код моста:\n${user.myCode}\n` +
+      `Отправьте его собеседнику, чтобы он подключился.`;
+    await sendMessage(env, "vk", chatId, text, kb);
+  }
 }
 
 // ============================================================
@@ -409,6 +538,13 @@ async function handleStateInput(env, platform, userId, chatId, text, user) {
 
   if (user.state === "removing_bridge") {
     if (Number.isInteger(n) && n >= 1 && n <= user.bridges.length) {
+      const chosen = user.bridges[n - 1];
+      if (chosen.platform === AI_PLATFORM) {
+        user.state = "idle";
+        await saveUser(env, platform, userId, user);
+        await sendMessage(env, platform, chatId, "ИИ-мост отвязать нельзя — он закреплён за тобой", kbFor(platform));
+        return true;
+      }
       const [removed] = user.bridges.splice(n - 1, 1);
       if (user.activeCode === removed.code) {
         user.activeCode = user.bridges.length > 0 ? user.bridges[0].code : null;
@@ -419,7 +555,7 @@ async function handleStateInput(env, platform, userId, chatId, text, user) {
       const pu = await getUser(env, removed.platform, removed.chatId);
       if (pu) {
         const before = pu.bridges.length;
-        pu.bridges = pu.bridges.filter((b) => !(b.code === user.myCode));
+        pu.bridges = pu.bridges.filter((b) => b.code !== user.myCode);
         if (pu.bridges.length !== before) {
           if (pu.activeCode === user.myCode) {
             pu.activeCode = pu.bridges.length > 0 ? pu.bridges[0].code : null;
@@ -456,6 +592,10 @@ async function tryConnect(env, platform, userId, chatId, text, user) {
   if (!m) return false;
   const code = m[1].toLowerCase();
 
+  if (code === AI_CODE) {
+    await sendMessage(env, platform, chatId, ERR_CODE_NOT_FOUND, kbFor(platform));
+    return true;
+  }
   if (code === user.myCode) {
     await sendMessage(env, platform, chatId, ERR_ONLY_OWN, kbFor(platform));
     return true;
@@ -464,7 +604,7 @@ async function tryConnect(env, platform, userId, chatId, text, user) {
     await sendMessage(env, platform, chatId, ERR_ALREADY_LINKED, kbFor(platform));
     return true;
   }
-  if (user.bridges.length >= MAX_BRIDGES) {
+  if (realBridgeCount(user) >= MAX_BRIDGES) {
     await sendMessage(env, platform, chatId, ERR_SELF_FULL, kbFor(platform));
     return true;
   }
@@ -479,7 +619,7 @@ async function tryConnect(env, platform, userId, chatId, text, user) {
     await sendMessage(env, platform, chatId, ERR_CODE_NOT_FOUND, kbFor(platform));
     return true;
   }
-  if (ownerUser.bridges.length >= MAX_BRIDGES) {
+  if (realBridgeCount(ownerUser) >= MAX_BRIDGES) {
     await sendMessage(env, platform, chatId, ERR_PARTNER_FULL, kbFor(platform));
     return true;
   }
@@ -521,6 +661,122 @@ async function showStats(env, platform, chatId) {
 }
 
 // ============================================================
+//  AI bridge (deepseek v4.1 1017 via aitunnel)
+// ============================================================
+
+async function aiRateOk(env, uid) {
+  const limit = Math.max(1, parseInt(env.AI_RATE_LIMIT || "30", 10) || 30);
+  const minute = Math.floor(Date.now() / 60000);
+  const key = `airate:${uid}:${minute}`;
+  const cur = parseInt((await env.BOT_KV.get(key)) || "0", 10) || 0;
+  if (cur >= limit) return false;
+  await env.BOT_KV.put(key, String(cur + 1), { expirationTtl: 120 });
+  return true;
+}
+
+function buildAiBody(env, text) {
+  const body = {
+    model: env.AI_MODEL || AI_DEFAULT_MODEL,
+    messages: [
+      { role: "system", content: env.AI_SYSTEM_PROMPT || AI_DEFAULT_SYSTEM },
+      { role: "user", content: text },
+    ],
+    stream: false,
+  };
+  const mt = parseInt(env.AI_MAX_TOKENS || "", 10);
+  if (Number.isInteger(mt) && mt > 0) body.max_tokens = mt;
+
+  const raw = (env.AI_EXTRA_JSON === undefined || env.AI_EXTRA_JSON === null) ? "" : String(env.AI_EXTRA_JSON).trim();
+  let extra;
+  if (!raw) extra = { search: true }; // по умолчанию поиск включён
+  else {
+    try { extra = JSON.parse(raw); }
+    catch (e) { console.error("AI_EXTRA_JSON:", e.message); extra = { search: true }; }
+  }
+  if (extra && typeof extra === "object" && !Array.isArray(extra)) Object.assign(body, extra);
+  return body;
+}
+
+function extractAiText(d) {
+  if (!d || typeof d !== "object") return null;
+  const ch = Array.isArray(d.choices) ? d.choices[0] : null;
+  if (ch) {
+    const m = ch.message || ch.delta || {};
+    let c = m.content;
+    if (Array.isArray(c)) c = c.map((x) => (typeof x === "string" ? x : (x && (x.text || x.content)) || "")).join("");
+    if (typeof c === "string" && c.trim()) return c.trim();
+    if (typeof m.reasoning_content === "string" && m.reasoning_content.trim()) return m.reasoning_content.trim();
+    if (typeof ch.text === "string" && ch.text.trim()) return ch.text.trim();
+  }
+  if (typeof d.output_text === "string" && d.output_text.trim()) return d.output_text.trim();
+  return null;
+}
+
+async function handleAiMessage(env, platform, userId, chatId, user, text) {
+  const kb = kbFor(platform);
+
+  if (!env.AITUNNEL_KEY) {
+    await sendMessage(env, platform, chatId, ERR_AI_NOT_CONFIGURED, kb);
+    return;
+  }
+  if (!(await aiRateOk(env, `${platform}:${userId}`))) {
+    await sendMessage(env, platform, chatId, ERR_AI_BUSY, kb);
+    return;
+  }
+
+  if (platform === "tg") await tgTyping(env, chatId);
+
+  const base = String(env.AI_BASE_URL || AI_DEFAULT_BASE).replace(/\/+$/, "");
+  const timeoutMs = Math.max(3000, parseInt(env.AI_TIMEOUT_MS || "25000", 10) || 25000);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+
+  let answer = null;
+  let errText = null;
+
+  try {
+    const r = await fetch(`${base}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${env.AITUNNEL_KEY}`,
+      },
+      body: JSON.stringify(buildAiBody(env, text)),
+      signal: ctrl.signal,
+    });
+    const raw = await r.text();
+    let d = null;
+    try { d = JSON.parse(raw); } catch (e) { /* not json */ }
+
+    if (!r.ok) {
+      let msg = raw;
+      if (d && d.error && d.error.message) msg = d.error.message;
+      console.error("AI HTTP", r.status, raw.slice(0, 500));
+      errText = `нейросеть вернула ошибку HTTP ${r.status}: ${String(msg).slice(0, 300)}`;
+    } else {
+      answer = extractAiText(d);
+      if (!answer) {
+        console.error("AI empty:", raw.slice(0, 500));
+        errText = "нейросеть вернула пустой ответ";
+      }
+    }
+  } catch (e) {
+    if (e && (e.name === "AbortError" || /abort/i.test(String(e.message || "")))) {
+      console.error("AI timeout");
+      errText = ERR_AI_TIMEOUT;
+    } else {
+      console.error("AI fetch:", e && e.message);
+      errText = ERR_AI_NET;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (answer) await sendChunks(env, platform, chatId, answer, kb);
+  else await sendMessage(env, platform, chatId, errText || ERR_AI_TIMEOUT, kb);
+}
+
+// ============================================================
 //  Text processor
 // ============================================================
 
@@ -531,9 +787,8 @@ async function processText(env, platform, userId, chatId, username, rawText) {
   const kb = kbFor(platform);
   const user = await ensureUser(env, platform, userId, username);
 
-  if (lower === "/start") {
-    await sendMessage(env, platform, chatId,
-      `Ваш код моста: "${user.myCode}". Отправьте его собеседнику, чтобы он подключился.`, kb);
+  if (lower === "/start" || lower === "создать мост") {
+    await sendMyCode(env, platform, chatId, user);
     return;
   }
 
@@ -542,11 +797,6 @@ async function processText(env, platform, userId, chatId, username, rawText) {
     if (handled) return;
   }
 
-  if (lower === "создать мост") {
-    await sendMessage(env, platform, chatId,
-      `Ваш код моста: "${user.myCode}". Отправьте его собеседнику, чтобы он подключился.`, kb);
-    return;
-  }
   if (lower === "просмотреть мосты") {
     await sendMessage(env, platform, chatId, renderBridges(user), kb);
     return;
@@ -587,6 +837,12 @@ async function processText(env, platform, userId, chatId, username, rawText) {
     await sendMessage(env, platform, chatId, ERR_NO_ACTIVE, kb);
     return;
   }
+
+  if (active.platform === AI_PLATFORM) {
+    await handleAiMessage(env, platform, userId, chatId, user, text);
+    return;
+  }
+
   const prefix = `[${user.myName} | ${platformLabel(platform)}]: `;
   await sendMessage(env, active.platform, active.chatId, prefix + text);
   await sendMessage(env, platform, chatId, OK_DELIVERED);
@@ -598,13 +854,11 @@ async function processText(env, platform, userId, chatId, username, rawText) {
 
 async function forwardTgPhoto(env, msg, active, chatId, user) {
   let fileId;
-  let isDoc = false;
   if (msg.photo && msg.photo.length > 0) {
     const arr = msg.photo;
     fileId = (arr.length >= 2 ? arr[arr.length - 2] : arr[arr.length - 1]).file_id;
   } else if (msg.document) {
     fileId = msg.document.file_id;
-    isDoc = true;
   } else return;
 
   const captionText = makeCaption(user.myName, "tg", msg.caption);
@@ -623,7 +877,7 @@ async function forwardTgPhoto(env, msg, active, chatId, user) {
       if (!att) { await refundPhoto(env); await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
       ok = await sendVk(env, active.chatId, captionText, null, att);
     }
-  } catch (e) { console.error("fwdTgPhoto:", e.message); ok = false; }
+  } catch (e) { console.error("fwdTgPhoto:", e && e.message); ok = false; }
   if (!ok) { await refundPhoto(env); await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
   await sendMessage(env, "tg", chatId, OK_DELIVERED, TG_KEYBOARD);
 }
@@ -645,7 +899,7 @@ async function forwardTgVoice(env, msg, voice, active, chatId, user) {
       if (!att) { await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
       ok = await sendVk(env, active.chatId, captionText, null, att);
     }
-  } catch (e) { console.error("fwdTgVoice:", e.message); ok = false; }
+  } catch (e) { console.error("fwdTgVoice:", e && e.message); ok = false; }
   if (!ok) { await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
   await bumpMedia(env);
   await sendMessage(env, "tg", chatId, OK_DELIVERED, TG_KEYBOARD);
@@ -677,10 +931,52 @@ async function forwardTgVideo(env, msg, video, active, chatId, user, isNote) {
       const blob = await downloadTgFile(env, video.file_id);
       if (!blob) { await sendMessage(env, "tg", chatId, ERR_DOWNLOAD, TG_KEYBOARD); return; }
       const att = await uploadDocToVk(env, active.chatId, blob, "video.mp4", false);
-      if (!att) { await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
+      if (!att) { await sendMessage(env, "tg", chatId, ERR_VK_BLOCKED, TG_KEYBOARD); return; }
       ok = await sendVk(env, active.chatId, captionText, null, att);
     }
-  } catch (e) { console.error("fwdTgVideo:", e.message); ok = false; }
+  } catch (e) { console.error("fwdTgVideo:", e && e.message); ok = false; }
+  if (!ok) { await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
+  await bumpMedia(env);
+  await sendMessage(env, "tg", chatId, OK_DELIVERED, TG_KEYBOARD);
+}
+
+async function forwardTgAnimation(env, msg, anim, active, chatId, user) {
+  if ((anim.file_size || 0) > MAX_TG_UPLOAD_BYTES) {
+    await sendMessage(env, "tg", chatId, ERR_VIDEO_LIMIT, TG_KEYBOARD);
+    return;
+  }
+  const captionText = makeCaption(user.myName, "tg", msg.caption);
+  let ok = false;
+  try {
+    if (active.platform === "tg") {
+      ok = await sendTgAnimationFileId(env, active.chatId, anim.file_id, captionText);
+    } else {
+      const blob = await downloadTgFile(env, anim.file_id);
+      if (!blob) { await sendMessage(env, "tg", chatId, ERR_DOWNLOAD, TG_KEYBOARD); return; }
+      const att = await uploadDocToVk(env, active.chatId, blob, "animation.mp4", false);
+      if (!att) { await sendMessage(env, "tg", chatId, ERR_VK_BLOCKED, TG_KEYBOARD); return; }
+      ok = await sendVk(env, active.chatId, captionText, null, att);
+    }
+  } catch (e) { console.error("fwdTgAnimation:", e && e.message); ok = false; }
+  if (!ok) { await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
+  await bumpMedia(env);
+  await sendMessage(env, "tg", chatId, OK_DELIVERED, TG_KEYBOARD);
+}
+
+async function forwardTgFile(env, fileId, filename, caption, active, chatId, user) {
+  const captionText = makeCaption(user.myName, "tg", caption);
+  let ok = false;
+  try {
+    if (active.platform === "tg") {
+      ok = await sendTgDocumentFileId(env, active.chatId, fileId, captionText);
+    } else {
+      const blob = await downloadTgFile(env, fileId);
+      if (!blob) { await sendMessage(env, "tg", chatId, ERR_DOWNLOAD, TG_KEYBOARD); return; }
+      const att = await uploadDocToVk(env, active.chatId, blob, filename || "file", false);
+      if (!att) { await sendMessage(env, "tg", chatId, ERR_VK_BLOCKED, TG_KEYBOARD); return; }
+      ok = await sendVk(env, active.chatId, captionText, null, att);
+    }
+  } catch (e) { console.error("fwdTgFile:", e && e.message); ok = false; }
   if (!ok) { await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
   await bumpMedia(env);
   await sendMessage(env, "tg", chatId, OK_DELIVERED, TG_KEYBOARD);
@@ -693,35 +989,25 @@ async function forwardTgDocument(env, msg, doc, active, chatId, user) {
     await sendMessage(env, "tg", chatId, ERR_DOC_TOO_BIG, TG_KEYBOARD);
     return;
   }
-  const captionText = makeCaption(user.myName, "tg", msg.caption);
-  const filename = doc.file_name || "file";
-  let ok = false;
-  try {
-    if (active.platform === "tg") {
-      ok = await sendTgDocumentFileId(env, active.chatId, doc.file_id, captionText);
-    } else {
-      const blob = await downloadTgFile(env, doc.file_id);
-      if (!blob) { await sendMessage(env, "tg", chatId, ERR_DOWNLOAD, TG_KEYBOARD); return; }
-      const att = await uploadDocToVk(env, active.chatId, blob, filename, false);
-      if (!att) { await sendMessage(env, "tg", chatId, ERR_VK_BLOCKED, TG_KEYBOARD); return; }
-      ok = await sendVk(env, active.chatId, captionText, null, att);
-    }
-  } catch (e) { console.error("fwdTgDoc:", e.message); ok = false; }
-  if (!ok) { await sendMessage(env, "tg", chatId, ERR_FORWARD, TG_KEYBOARD); return; }
-  await bumpMedia(env);
-  await sendMessage(env, "tg", chatId, OK_DELIVERED, TG_KEYBOARD);
+  await forwardTgFile(env, doc.file_id, doc.file_name || "file", msg.caption, active, chatId, user);
 }
 
 async function processTgMedia(env, msg, userId, chatId, username) {
   const user = await ensureUser(env, "tg", userId, username);
+  if (!user.activeCode)
+    async function processTgMedia(env, msg, userId, chatId, username) {
+  const user = await ensureUser(env, "tg", userId, username);
   if (!user.activeCode) { await sendMessage(env, "tg", chatId, ERR_NO_ACTIVE, TG_KEYBOARD); return; }
   const active = user.bridges.find((b) => b.code === user.activeCode);
   if (!active) { await sendMessage(env, "tg", chatId, ERR_NO_ACTIVE, TG_KEYBOARD); return; }
+  if (active.platform === AI_PLATFORM) { await sendMessage(env, "tg", chatId, ERR_AI_ONLY_TEXT, TG_KEYBOARD); return; }
 
   if (msg.photo && msg.photo.length > 0) { await forwardTgPhoto(env, msg, active, chatId, user); return; }
-  if (msg.voice)  { await forwardTgVoice(env, msg, msg.voice, active, chatId, user); return; }
-  if (msg.video)  { await forwardTgVideo(env, msg, msg.video, active, chatId, user, false); return; }
-  if (msg.video_note) { await forwardTgVideo(env, msg, msg.video_note, active, chatId, user, true); return; }
+  if (msg.voice)       { await forwardTgVoice(env, msg, msg.voice, active, chatId, user); return; }
+  if (msg.video)       { await forwardTgVideo(env, msg, msg.video, active, chatId, user, false); return; }
+  if (msg.video_note)  { await forwardTgVideo(env, msg, msg.video_note, active, chatId, user, true); return; }
+  if (msg.animation)   { await forwardTgAnimation(env, msg, msg.animation, active, chatId, user); return; }
+  if (msg.audio)       { await forwardTgFile(env, msg.audio.file_id, msg.audio.file_name || "audio.mp3", msg.caption, active, chatId, user); return; }
   if (msg.document) {
     const mime = msg.document.mime_type || "";
     if (mime.startsWith("image/")) {
@@ -756,7 +1042,7 @@ async function forwardVkPhoto(env, msg, att, active, chatId, user) {
       if (!chosen) chosen = sizes.reduce((m, s) => (s.width * s.height > m.width * m.height ? s : m), sizes[0]);
       ok = await sendTgPhotoUrl(env, active.chatId, chosen.url, captionText);
     }
-  } catch (e) { console.error("fwdVkPhoto:", e.message); ok = false; }
+  } catch (e) { console.error("fwdVkPhoto:", e && e.message); ok = false; }
   if (!ok) { await refundPhoto(env); await sendMessage(env, "vk", chatId, ERR_FORWARD, VK_KEYBOARD); return; }
   await sendMessage(env, "vk", chatId, OK_DELIVERED, VK_KEYBOARD);
 }
@@ -778,7 +1064,7 @@ async function forwardVkVoice(env, msg, am, active, chatId, user) {
       if (!blob) { await sendMessage(env, "vk", chatId, ERR_DOWNLOAD, VK_KEYBOARD); return; }
       ok = await sendTgVoiceBlob(env, active.chatId, blob, captionText);
     }
-  } catch (e) { console.error("fwdVkVoice:", e.message); ok = false; }
+  } catch (e) { console.error("fwdVkVoice:", e && e.message); ok = false; }
   if (!ok) { await sendMessage(env, "vk", chatId, ERR_FORWARD, VK_KEYBOARD); return; }
   await bumpMedia(env);
   await sendMessage(env, "vk", chatId, OK_DELIVERED, VK_KEYBOARD);
@@ -789,24 +1075,42 @@ async function forwardVkVideo(env, msg, v, active, chatId, user) {
     await sendMessage(env, "vk", chatId, ERR_VIDEO_LIMIT, VK_KEYBOARD); return;
   }
   const captionText = makeCaption(user.myName, "vk", msg.text);
+  const isSquare = (v.width || 0) > 0 && v.width === v.height;
   let ok = false;
+
   try {
     if (active.platform === "vk") {
       let ref = `video${v.owner_id}_${v.id}`;
       if (v.access_key) ref += `_${v.access_key}`;
       ok = await sendVk(env, active.chatId, captionText, null, ref);
     } else {
-      const url = await getVkVideoMp4(env, v);
-      if (!url) { await sendMessage(env, "vk", chatId, ERR_FORWARD, VK_KEYBOARD); return; }
-      const blob = await downloadUrl(url);
-      if (!blob) { await sendMessage(env, "vk", chatId, ERR_DOWNLOAD, VK_KEYBOARD); return; }
-      if ((v.width || 0) > 0 && v.width === v.height) {
-        ok = await sendTgVideoNoteBlob(env, active.chatId, blob);
-      } else {
-        ok = await sendTgVideoBlob(env, active.chatId, blob, captionText);
+      const found = await getVkVideoMp4(env, v);
+      if (!found) {
+        console.error("VK video not downloadable:", v.owner_id, v.id);
+        await sendMessage(env, "vk", chatId,
+          `${ERR_VK_VIDEO_NO_ACCESS}https://vk.com/video${v.owner_id}_${v.id}`, VK_KEYBOARD);
+        return;
       }
+      console.log("VK video url via", found.src);
+
+      if (isSquare) {
+        const blob = await downloadUrl(found.url, vkHeaders());
+        if (blob && blob.size <= MAX_TG_UPLOAD_BYTES) {
+          ok = await sendTgVideoNoteBlob(env, active.chatId, blob);
+        }
+      } else {
+        ok = await sendTgVideoUrl(env, active.chatId, found.url, captionText);
+        if (!ok) {
+          const blob = await downloadUrl(found.url, vkHeaders());
+          if (blob && blob.size <= MAX_TG_UPLOAD_BYTES) {
+            ok = await sendTgVideoBlob(env, active.chatId, blob, captionText);
+          }
+        }
+      }
+      if (!ok) { await sendMessage(env, "vk", chatId, ERR_FORWARD, VK_KEYBOARD); return; }
     }
-  } catch (e) { console.error("fwdVkVideo:", e.message); ok = false; }
+  } catch (e) { console.error("fwdVkVideo:", e && e.message); ok = false; }
+
   if (!ok) { await sendMessage(env, "vk", chatId, ERR_FORWARD, VK_KEYBOARD); return; }
   await bumpMedia(env);
   await sendMessage(env, "vk", chatId, OK_DELIVERED, VK_KEYBOARD);
@@ -825,12 +1129,11 @@ async function forwardVkDocument(env, msg, doc, active, chatId, user) {
       if (doc.access_key) ref += `_${doc.access_key}`;
       ok = await sendVk(env, active.chatId, captionText, null, ref);
     } else {
-      // Скачиваем чтобы сохранить оригинальное имя файла
-      const blob = await downloadUrl(doc.url);
+      const blob = await downloadUrl(doc.url, vkHeaders());
       if (!blob) { await sendMessage(env, "vk", chatId, ERR_DOWNLOAD, VK_KEYBOARD); return; }
       ok = await sendTgDocumentBlob(env, active.chatId, blob, filename, captionText);
     }
-  } catch (e) { console.error("fwdVkDoc:", e.message); ok = false; }
+  } catch (e) { console.error("fwdVkDoc:", e && e.message); ok = false; }
   if (!ok) { await sendMessage(env, "vk", chatId, ERR_FORWARD, VK_KEYBOARD); return; }
   await bumpMedia(env);
   await sendMessage(env, "vk", chatId, OK_DELIVERED, VK_KEYBOARD);
@@ -841,6 +1144,7 @@ async function processVkMedia(env, msg, userId, chatId, username) {
   if (!user.activeCode) { await sendMessage(env, "vk", chatId, ERR_NO_ACTIVE, VK_KEYBOARD); return; }
   const active = user.bridges.find((b) => b.code === user.activeCode);
   if (!active) { await sendMessage(env, "vk", chatId, ERR_NO_ACTIVE, VK_KEYBOARD); return; }
+  if (active.platform === AI_PLATFORM) { await sendMessage(env, "vk", chatId, ERR_AI_ONLY_TEXT, VK_KEYBOARD); return; }
 
   const atts = msg.attachments || [];
   const photos = atts.filter((a) => a.type === "photo");
@@ -848,10 +1152,10 @@ async function processVkMedia(env, msg, userId, chatId, username) {
     await sendMessage(env, "vk", chatId, ERR_ALBUM, VK_KEYBOARD); return;
   }
   for (const a of atts) {
-    if (a.type === "photo")        { await forwardVkPhoto(env, msg, a, active, chatId, user); return; }
-    if (a.type === "audio_message"){ await forwardVkVoice(env, msg, a.audio_message, active, chatId, user); return; }
-    if (a.type === "video")        { await forwardVkVideo(env, msg, a.video, active, chatId, user); return; }
-    if (a.type === "doc")          { await forwardVkDocument(env, msg, a.doc, active, chatId, user); return; }
+    if (a.type === "photo")          { await forwardVkPhoto(env, msg, a, active, chatId, user); return; }
+    if (a.type === "audio_message")  { await forwardVkVoice(env, msg, a.audio_message, active, chatId, user); return; }
+    if (a.type === "video")          { await forwardVkVideo(env, msg, a.video, active, chatId, user); return; }
+    if (a.type === "doc")            { await forwardVkDocument(env, msg, a.doc, active, chatId, user); return; }
   }
 }
 
@@ -867,7 +1171,7 @@ async function handleTgUpdate(update, env) {
   const chatId = msg.chat.id;
   const username = from.username ? "@" + from.username : (from.first_name || "пользователь");
 
-  if (msg.media_group_id) {
+  if (msg.media_group_id && (msg.photo || msg.video || msg.document || msg.animation || msg.audio)) {
     const dk = `album:${chatId}:${msg.media_group_id}`;
     if (!(await env.BOT_KV.get(dk))) {
       await env.BOT_KV.put(dk, "1", { expirationTtl: 60 });
@@ -877,7 +1181,7 @@ async function handleTgUpdate(update, env) {
   }
   if (msg.sticker) return;
 
-  const hasMedia = !!(msg.photo || msg.voice || msg.video || msg.video_note || msg.document);
+  const hasMedia = !!(msg.photo || msg.voice || msg.video || msg.video_note || msg.document || msg.animation || msg.audio);
   if (hasMedia) {
     await processTgMedia(env, msg, userId, chatId, username);
   } else if (typeof msg.text === "string") {
