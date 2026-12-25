@@ -705,7 +705,8 @@ function extractAiText(d) {
     let c = m.content;
     if (Array.isArray(c)) c = c.map((x) => (typeof x === "string" ? x : (x && (x.text || x.content)) || "")).join("");
     if (typeof c === "string" && c.trim()) return c.trim();
-    if (typeof m.reasoning_content === "string" && m.reasoning_content.trim()) return m.reasoning_content.trim();
+    const r = m.reasoning || m.reasoning_content;   // только если content пустой
+    if (typeof r === "string" && r.trim()) return r.trim();
     if (typeof ch.text === "string" && ch.text.trim()) return ch.text.trim();
   }
   if (typeof d.output_text === "string" && d.output_text.trim()) return d.output_text.trim();
@@ -755,6 +756,9 @@ async function handleAiMessage(env, platform, userId, chatId, user, text) {
       errText = `нейросеть вернула ошибку HTTP ${r.status}: ${String(msg).slice(0, 300)}`;
     } else {
       answer = extractAiText(d);
+            const rt = d && d.usage && d.usage.completion_tokens_details
+        ? d.usage.completion_tokens_details.reasoning_tokens : null;
+      if (rt) console.warn("AI reasoning_tokens:", rt, "— размышления всё ещё включены");
       if (!answer) {
         console.error("AI empty:", raw.slice(0, 500));
         errText = "нейросеть вернула пустой ответ";
